@@ -1,6 +1,14 @@
 # GLIX Action – the Git Log Identifier eXtractor
 
-This action extracts all Jira issue keys from a certain git commit and its relevant parents
+This action extracts all Jira issue keys from a certain git commit and its relevant parents.
+
+Relevant commits are:
+- for a merge commit: the merge commit itself and all commits that the merge brought in (`<first parent>..<commit>`)
+- for a direct commit on the main branch: only the commit itself
+- for a commit on a branch that is not (yet) merged: all commits that are not on the main branch (`<mainBranch>..<commit>`)
+
+The full commit messages are searched (subject and body), so a key that only appears in a PR title
+(the body of a GitHub merge commit) is found as well. Each key is reported only once.
 
 The regex is based on [Atlassian Documentation](https://confluence.atlassian.com/stashkb/integrating-with-custom-jira-issue-key-313460921.html).
 
@@ -10,16 +18,16 @@ The regex is based on [Atlassian Documentation](https://confluence.atlassian.com
 - `baseDir`: (optional) the path of the git repo to use
 
 ## Outputs
-- `issueKeys`: the found Jira issue keys from all commit messages separated by a comma (e.g. `TEST-1,TEST-2`)
+- `issueKeys`: the found Jira issue keys from all commit messages separated by a comma, without duplicates (e.g. `TEST-1,TEST-2`)
 
 ## Usage
 
 Most of you probably use "actions/checkout@v2" (or v3) to checkout the repo in the action run.
 By default that action uses a `fetch-depth` of 1, so only the last commit is fetched. 
 This plugin "walks" the repository so we need more commits. Therefore
-you have to define a higher `fetch-depth` so we have a certain git history.
-A good value for example would be 30. Values higher than 50 don't make sense
-as the plugin caps logs to 50 elements.
+you have to define a `fetch-depth` that covers all commits of the merged branch
+(e.g. `1000` for release merges), or `0` for the full history.
+The number of evaluated commits is not limited.
 
 ### Example usage
 ```yaml

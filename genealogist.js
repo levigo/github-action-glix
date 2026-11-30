@@ -43,7 +43,7 @@ async function findRelevantCommits(commitId, mainBranch, baseDir) {
         // case: This is a merge commit. If the mainBranch is involved, find all commits that are
         // not on the mainBranch. Else: Use the first parent instead of mainBranch.
         const parentCommits = await getParents(commitId);
-        core.debug("Found parents: " + !!parentCommits ? parentCommits.length : 0);
+        core.debug("Found commits: " + (parentCommits ? parentCommits.length : 0));
         commitMessages = getCommitMessages(parentCommits);
     } else { // else: This is not a merge commit
         const isOnMainBranch = await isOnBranch(commitId, mainBranch);
@@ -55,6 +55,7 @@ async function findRelevantCommits(commitId, mainBranch, baseDir) {
         } else {
             // case: commit on branch != mainBranch -> all commits which are not on mainBranch are relevant
             const parentCommits = await getParents(commitId, mainBranch);
+            core.debug("Found commits: " + (parentCommits ? parentCommits.length : 0));
             commitMessages = getCommitMessages(parentCommits);
         }
     }
@@ -79,25 +80,25 @@ async function isMergeCommit(commitId) {
 }
 
 /**
- * Gets the ID of the commit where the branch started (for merge-commits).
+ * Gets the ID of the commit where the branch started (for merge-commits): the first parent.
  *
  * @param commitId
  * @returns {Promise<string|undefined>}
  */
 async function getBaseId(commitId) {
-    let info = await git.show(commitId);
-    info = info.split("\n");
-    if (info[1].toLowerCase().indexOf("merge:") === 0) {
-        const arr = info[1].toLowerCase().split(" ");
-        return arr[1];
+    try {
+        const baseId = await git.revparse(commitId + "^1");
+        return baseId.trim() || undefined;
+    } catch (e) {
+        return undefined;
     }
-    return undefined;
 }
 
 /**
- * Gets the IDs of all parents for the given commitId back to the baseId.
+ * Gets all commits reachable from the given commitId but not from the baseId (git log baseId..commitId).
  * If baseId is empty, we try to find the baseId which is only possible for merge-commits.
- * The commitId itself is not part of the result and the result will be cut at 50 commits.
+ * The commitId itself is part of the result (for a merge commit it holds the PR title), and the
+ * result is not limited: the caller's checkout must contain enough history (fetch-depth).
  *
  * @param commitId
  * @param baseId
@@ -109,40 +110,40 @@ async function getParents(commitId, baseId) {
     }
     if (!!baseId) {
         core.debug("Searching parents from " + baseId + " to " + commitId);
-        const log = await git.log({from: baseId, to: commitId})
-        return log.all.slice(1, 51); // omit the first as it is the commitId itself
+        const log = await git.log({from: baseId, to: commitId});
+        return log.all;
     } else {
         return undefined;
     }
 }
 
 /**
- * Gets the commit message for a certain commitId
+ * Gets the full commit message (subject and body) for a certain commitId
  *
  * @param commitId
- * @returns {Promise<*>}
+ * @returns {Promise<string>}
  */
 async function getCommitMessage(commitId) {
-    let info = await git.show([commitId, "--pretty=oneline"]);
-    return info.split("\n")[0].replace(commitId + " ", "");
+    return git.show(["-s", "--format=%B", commitId]);
 }
 
 /**
- * Gets the commit messages of the given commits
+ * Gets the full commit messages (subject and body) of the given commits
  *
  * @param commits
- * @returns {*[]}
+ * @returns {string[]}
  */
 function getCommitMessages(commits) {
-    const retVal = [];
-    for (let i = 0; i < commits.length; i++) {
-        let commit = commits[i];
-        if (typeof commit !== "string") {
-            commit = commit.message;
-        }
-        retVal[retVal.length] = commit;
+    if (!commits) {
+        return [];
     }
-    return retVal;
+    return commits.map(commit => {
+        if (typeof commit === "string") {
+            return commit;
+        }
+        // simple-git: "message" is the subject line only, "body" is the rest
+        return commit.body ? commit.message + "\n\n" + commit.body : commit.message;
+    });
 }
 
 /**

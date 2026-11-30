@@ -1,4 +1,4 @@
-const main = require('./index');
+const main = require('./keys');
 
 test('extracts simple keys', () => {
     expect(main.getJiraIssueKeys([
@@ -29,6 +29,17 @@ test('extracts from conventionalcommit', () => {
         "fix(FOO-17): do something",
     ])).toStrictEqual([
         "FOO-17"
+    ]);
+});
+
+test('removes duplicate keys and keeps the order of first occurrence', () => {
+    expect(main.getJiraIssueKeys([
+        "fix(FOO-2): first",
+        "fix(FOO-1): second FOO-2",
+        "fix(FOO-2): third",
+    ])).toStrictEqual([
+        "FOO-2",
+        "FOO-1"
     ]);
 });
 
