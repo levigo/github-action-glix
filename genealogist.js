@@ -7,6 +7,9 @@ let git;
 
 /**
  * This will find all relevant commits for a given commitId and return the commit messages of them.
+ * The returned message of a commit is its subject line; for merge commits the first line of the
+ * body is added, because GitHub puts the PR title there. The rest of the body is ignored, as it
+ * usually only mentions other issues.
  * Relevant means one of the following 3:
  * <ul>
  *     <li>a merge-commit: all commits of the feature-branch are searched</li>
@@ -102,7 +105,7 @@ async function getBaseId(commitId) {
  *
  * @param commitId
  * @param baseId
- * @returns {Promise<undefined|*>}
+ * @returns {Promise<undefined|{isMerge: boolean, subject: string, body: string}[]>}
  */
 async function getParents(commitId, baseId) {
     if (!baseId) {
@@ -110,25 +113,37 @@ async function getParents(commitId, baseId) {
     }
     if (!!baseId) {
         core.debug("Searching parents from " + baseId + " to " + commitId);
-        const log = await git.log({from: baseId, to: commitId});
-        return log.all;
+        // record separator \x1e between commits, unit separator \x1f between fields
+        const log = await git.raw(["log", "--format=%x1e%P%x1f%s%x1f%b", baseId + ".." + commitId]);
+        return log.split("\x1e")
+            .filter(record => record.trim().length > 0)
+            .map(record => {
+                const [parents, subject, body] = record.split("\x1f");
+                return {
+                    isMerge: parents.trim().split(/\s+/).length > 1,
+                    subject: subject,
+                    body: body || ""
+                };
+            });
     } else {
         return undefined;
     }
 }
 
 /**
- * Gets the full commit message (subject and body) for a certain commitId
+ * Gets the subject line of the commit message for a certain (non-merge) commitId
  *
  * @param commitId
  * @returns {Promise<string>}
  */
 async function getCommitMessage(commitId) {
-    return git.show(["-s", "--format=%B", commitId]);
+    const subject = await git.show(["-s", "--format=%s", commitId]);
+    return subject.trim();
 }
 
 /**
- * Gets the full commit messages (subject and body) of the given commits
+ * Gets the relevant part of the commit messages of the given commits: the subject line, and for
+ * merge commits additionally the first non-empty line of the body (the PR title on GitHub).
  *
  * @param commits
  * @returns {string[]}
@@ -138,11 +153,11 @@ function getCommitMessages(commits) {
         return [];
     }
     return commits.map(commit => {
-        if (typeof commit === "string") {
-            return commit;
+        if (!commit.isMerge) {
+            return commit.subject;
         }
-        // simple-git: "message" is the subject line only, "body" is the rest
-        return commit.body ? commit.message + "\n\n" + commit.body : commit.message;
+        const prTitle = commit.body.split("\n").map(line => line.trim()).find(line => line.length > 0);
+        return prTitle ? commit.subject + "\n" + prTitle : commit.subject;
     });
 }
 

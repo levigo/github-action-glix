@@ -7,8 +7,9 @@ Relevant commits are:
 - for a direct commit on the main branch: only the commit itself
 - for a commit on a branch that is not (yet) merged: all commits that are not on the main branch (`<mainBranch>..<commit>`)
 
-The full commit messages are searched (subject and body), so a key that only appears in a PR title
-(the body of a GitHub merge commit) is found as well. Each key is reported only once.
+The subject line of every commit is searched. For merge commits the first line of the body is
+searched as well, because GitHub puts the PR title there. The rest of the body is ignored, as it
+usually only mentions other issues ("see also TEST-4"). Each key is reported only once.
 
 The regex is based on [Atlassian Documentation](https://confluence.atlassian.com/stashkb/integrating-with-custom-jira-issue-key-313460921.html).
 
