@@ -2,6 +2,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const simpleGit = require("simple-git");
+const core = require("@actions/core");
 const findRelevantCommits = require("./genealogist");
 const {getJiraIssueKeys} = require("./keys");
 
@@ -107,4 +108,67 @@ test('commit on unmerged feature branch: evaluates all branch commits including 
     const keys = getJiraIssueKeys(await findRelevantCommits(headId, "main", dir));
 
     expect(keys.sort()).toStrictEqual(["FOO-1", "FOO-2"]);
+});
+
+test('only the first line counts, even without a blank line after it', async () => {
+    const mergeId = await mergeFeatureBranch(
+        ["fix(FOO-1): subject\nSince FOO-2 we use UTF-8"],
+        "Merge pull request #1 from org/some-branch\nfix(FOO-3): PR title\nmentions FOO-4");
+
+    const keys = getJiraIssueKeys(await findRelevantCommits(mergeId, "main", dir));
+
+    expect(keys.sort()).toStrictEqual(["FOO-1", "FOO-3"]);
+});
+
+test('direct commit on main branch: only the first line counts without a blank line', async () => {
+    const commitId = await commit("fix(FOO-1): subject\nSince FOO-2 we use UTF-8");
+
+    const keys = getJiraIssueKeys(await findRelevantCommits(commitId, "main", dir));
+
+    expect(keys).toStrictEqual(["FOO-1"]);
+});
+
+test('commit on unmerged feature branch: ignores main commits made after the fork', async () => {
+    await git.checkoutLocalBranch("feature");
+    const headId = await commit("fix(FOO-1): on feature");
+    await git.checkout("main");
+    await commit("fix(MAIN-1): on main after the fork", "main.txt");
+
+    const keys = getJiraIssueKeys(await findRelevantCommits(headId, "main", dir));
+
+    expect(keys).toStrictEqual(["FOO-1"]);
+});
+
+describe('shallow clone warning', () => {
+    let warning, cloneDir;
+
+    beforeEach(() => {
+        warning = jest.spyOn(core, "warning").mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        warning.mockRestore();
+        if (cloneDir) {
+            fs.rmSync(cloneDir, {recursive: true, force: true});
+            cloneDir = undefined;
+        }
+    });
+
+    test('warns for a shallow clone', async () => {
+        const mergeId = await mergeFeatureBranch(["fix(FOO-1): change"], "Merge branch 'feature'");
+        cloneDir = fs.mkdtempSync(path.join(os.tmpdir(), "glix-clone-"));
+        await simpleGit().clone("file://" + dir, cloneDir, ["--depth", "1", "--branch", "main"]);
+
+        await findRelevantCommits(mergeId, "main", cloneDir);
+
+        expect(warning).toHaveBeenCalledWith(expect.stringContaining("shallow clone"));
+    });
+
+    test('does not warn for a full clone', async () => {
+        const commitId = await commit("fix(FOO-1): subject");
+
+        await findRelevantCommits(commitId, "main", dir);
+
+        expect(warning).not.toHaveBeenCalled();
+    });
 });

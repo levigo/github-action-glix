@@ -13,8 +13,8 @@ let git;
 
 /**
  * This will find all relevant commits for a given commitId and return the commit messages of them.
- * The returned message of a commit is its subject line; for merge commits the first line of the
- * body is added, because GitHub puts the PR title there. The rest of the body is ignored, as it
+ * The returned message of a commit is its first line; for merge commits the next non-empty line
+ * is added, because GitHub puts the PR title there. The rest of the message is ignored, as it
  * usually only mentions other issues.
  * Relevant means one of the following 3:
  * <ul>
@@ -44,6 +44,7 @@ async function findRelevantCommits(commitId, mainBranch, baseDir) {
         mainBranch = "master";
     }
     core.debug("Using the following mainBranch: " + mainBranch);
+    await warnIfShallow();
     core.debug("Starting search of relevant parents for the following commit: " + commitId);
     const isMerge = await isMergeCommit(commitId);
     core.debug("Is this a merge commit? " + isMerge);
@@ -111,7 +112,7 @@ async function getBaseId(commitId) {
  *
  * @param commitId
  * @param baseId
- * @returns {Promise<undefined|{isMerge: boolean, subject: string, body: string}[]>}
+ * @returns {Promise<undefined|{isMerge: boolean, subject: string, body: string[]}[]>}
  */
 async function getParents(commitId, baseId) {
     if (!baseId) {
@@ -119,16 +120,18 @@ async function getParents(commitId, baseId) {
     }
     if (!!baseId) {
         core.debug("Searching parents from " + baseId + " to " + commitId);
-        // record separator \x1e between commits, unit separator \x1f between fields
-        const log = await git.raw(["log", "--format=%x1e%P%x1f%s%x1f%b", baseId + ".." + commitId]);
+        // record separator \x1e between commits, unit separator \x1f between fields.
+        // %B (raw message) instead of %s/%b: %s joins all lines up to the first blank line.
+        const log = await git.raw(["log", "--format=%x1e%P%x1f%B", baseId + ".." + commitId]);
         return log.split("\x1e")
             .filter(record => record.trim().length > 0)
             .map(record => {
-                const [parents, subject, body] = record.split("\x1f");
+                const [parents, message] = record.split("\x1f");
+                const lines = splitLines(message);
                 return {
                     isMerge: parents.trim().split(/\s+/).length > 1,
-                    subject: subject,
-                    body: body || ""
+                    subject: lines[0],
+                    body: lines.slice(1)
                 };
             });
     } else {
@@ -137,19 +140,46 @@ async function getParents(commitId, baseId) {
 }
 
 /**
- * Gets the subject line of the commit message for a certain (non-merge) commitId
+ * Splits a raw commit message into trimmed lines (handles CRLF).
+ *
+ * @param message
+ * @returns {string[]}
+ */
+function splitLines(message) {
+    return (message || "").split(/\r?\n/).map(line => line.trim());
+}
+
+/**
+ * Gets the first line of the commit message for a certain (non-merge) commitId
  *
  * @param commitId
  * @returns {Promise<string>}
  */
 async function getCommitMessage(commitId) {
-    const subject = await git.show(["-s", "--format=%s", commitId]);
-    return subject.trim();
+    const message = await git.show(["-s", "--format=%B", commitId]);
+    return splitLines(message)[0];
 }
 
 /**
- * Gets the relevant part of the commit messages of the given commits: the subject line, and for
- * merge commits additionally the first non-empty line of the body (the PR title on GitHub).
+ * Warns if the repository is a shallow clone: then merge commits may not be recognized (missing
+ * parents) and the evaluated range may be truncated, so issue keys can be missing silently.
+ */
+async function warnIfShallow() {
+    try {
+        const shallow = await git.revparse(["--is-shallow-repository"]);
+        if (shallow.trim() === "true") {
+            core.warning("The repository is a shallow clone. Merge commits may not be recognized and "
+                + "commits may be missing, so issue keys can be missing. Use a fetch-depth that covers "
+                + "all commits of the merged branch, or 0 for the full history.");
+        }
+    } catch (e) {
+        core.debug("Could not check for a shallow repository: " + e.message);
+    }
+}
+
+/**
+ * Gets the relevant part of the commit messages of the given commits: the first line, and for
+ * merge commits additionally the next non-empty line (the PR title on GitHub).
  *
  * @param commits
  * @returns {string[]}
@@ -162,7 +192,7 @@ function getCommitMessages(commits) {
         if (!commit.isMerge) {
             return commit.subject;
         }
-        const prTitle = commit.body.split("\n").map(line => line.trim()).find(line => line.length > 0);
+        const prTitle = commit.body.find(line => line.length > 0);
         return prTitle ? commit.subject + "\n" + prTitle : commit.subject;
     });
 }

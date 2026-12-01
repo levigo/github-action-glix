@@ -7,9 +7,10 @@ Relevant commits are:
 - for a direct commit on the main branch: only the commit itself
 - for a commit on a branch that is not (yet) merged: all commits that are not on the main branch (`<mainBranch>..<commit>`)
 
-The subject line of every commit is searched. For merge commits the first line of the body is
-searched as well, because GitHub puts the PR title there. The rest of the body is ignored, as it
-usually only mentions other issues ("see also TEST-4"). Each key is reported only once.
+Only the first line of every commit message is searched, even if no blank line follows it. For
+merge commits the next non-empty line is searched as well, because GitHub puts the PR title there.
+The rest of the message is ignored, as it usually only mentions other issues ("see also TEST-4").
+Each key is reported only once.
 
 The regex is based on [Atlassian Documentation](https://confluence.atlassian.com/stashkb/integrating-with-custom-jira-issue-key-313460921.html).
 
@@ -28,13 +29,14 @@ By default that action uses a `fetch-depth` of 1, so only the last commit is fet
 This plugin "walks" the repository so we need more commits. Therefore
 you have to define a `fetch-depth` that covers all commits of the merged branch
 (e.g. `1000` for release merges), or `0` for the full history.
-The number of evaluated commits is not limited.
+The number of evaluated commits is not limited. If the checkout is a shallow clone, the action
+logs a warning, because merge commits may then not be recognized and keys can be missing.
 
 ### Example usage
 ```yaml
 - uses: actions/checkout@v3
   with:
-    fetch-depth: '30'
+    fetch-depth: '0'
 - uses: levigo/github-action-glix@v1.0
   id: glix
   with:
@@ -50,7 +52,7 @@ for all those Jira issues.
 ```yaml
   - uses: actions/checkout@v3
     with:
-      fetch-depth: '30'
+      fetch-depth: '0'
 
   - uses: levigo/github-action-glix@v1.0
     id: glix
