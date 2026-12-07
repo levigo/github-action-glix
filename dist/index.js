@@ -13,6 +13,9 @@ let git;
 
 /**
  * This will find all relevant commits for a given commitId and return the commit messages of them.
+ * The returned message of a commit is its first line; for merge commits the next non-empty line
+ * is added, because GitHub puts the PR title there. The rest of the message is ignored, as it
+ * usually only mentions other issues.
  * Relevant means one of the following 3:
  * <ul>
  *     <li>a merge-commit: all commits of the feature-branch are searched</li>
@@ -41,6 +44,7 @@ async function findRelevantCommits(commitId, mainBranch, baseDir) {
         mainBranch = "master";
     }
     core.debug("Using the following mainBranch: " + mainBranch);
+    await warnIfShallow();
     core.debug("Starting search of relevant parents for the following commit: " + commitId);
     const isMerge = await isMergeCommit(commitId);
     core.debug("Is this a merge commit? " + isMerge);
@@ -49,7 +53,7 @@ async function findRelevantCommits(commitId, mainBranch, baseDir) {
         // case: This is a merge commit. If the mainBranch is involved, find all commits that are
         // not on the mainBranch. Else: Use the first parent instead of mainBranch.
         const parentCommits = await getParents(commitId);
-        core.debug("Found parents: " + !!parentCommits ? parentCommits.length : 0);
+        core.debug("Found commits: " + (parentCommits ? parentCommits.length : 0));
         commitMessages = getCommitMessages(parentCommits);
     } else { // else: This is not a merge commit
         const isOnMainBranch = await isOnBranch(commitId, mainBranch);
@@ -61,6 +65,7 @@ async function findRelevantCommits(commitId, mainBranch, baseDir) {
         } else {
             // case: commit on branch != mainBranch -> all commits which are not on mainBranch are relevant
             const parentCommits = await getParents(commitId, mainBranch);
+            core.debug("Found commits: " + (parentCommits ? parentCommits.length : 0));
             commitMessages = getCommitMessages(parentCommits);
         }
     }
@@ -85,29 +90,29 @@ async function isMergeCommit(commitId) {
 }
 
 /**
- * Gets the ID of the commit where the branch started (for merge-commits).
+ * Gets the ID of the commit where the branch started (for merge-commits): the first parent.
  *
  * @param commitId
  * @returns {Promise<string|undefined>}
  */
 async function getBaseId(commitId) {
-    let info = await git.show(commitId);
-    info = info.split("\n");
-    if (info[1].toLowerCase().indexOf("merge:") === 0) {
-        const arr = info[1].toLowerCase().split(" ");
-        return arr[1];
+    try {
+        const baseId = await git.revparse(commitId + "^1");
+        return baseId.trim() || undefined;
+    } catch (e) {
+        return undefined;
     }
-    return undefined;
 }
 
 /**
- * Gets the IDs of all parents for the given commitId back to the baseId.
+ * Gets all commits reachable from the given commitId but not from the baseId (git log baseId..commitId).
  * If baseId is empty, we try to find the baseId which is only possible for merge-commits.
- * The commitId itself is not part of the result and the result will be cut at 50 commits.
+ * The commitId itself is part of the result (for a merge commit it holds the PR title), and the
+ * result is not limited: the caller's checkout must contain enough history (fetch-depth).
  *
  * @param commitId
  * @param baseId
- * @returns {Promise<undefined|*>}
+ * @returns {Promise<undefined|{isMerge: boolean, subject: string, body: string[]}[]>}
  */
 async function getParents(commitId, baseId) {
     if (!baseId) {
@@ -115,40 +120,81 @@ async function getParents(commitId, baseId) {
     }
     if (!!baseId) {
         core.debug("Searching parents from " + baseId + " to " + commitId);
-        const log = await git.log({from: baseId, to: commitId})
-        return log.all.slice(1, 51); // omit the first as it is the commitId itself
+        // record separator \x1e between commits, unit separator \x1f between fields.
+        // %B (raw message) instead of %s/%b: %s joins all lines up to the first blank line.
+        const log = await git.raw(["log", "--format=%x1e%P%x1f%B", baseId + ".." + commitId]);
+        return log.split("\x1e")
+            .filter(record => record.trim().length > 0)
+            .map(record => {
+                const [parents, message] = record.split("\x1f");
+                const lines = splitLines(message);
+                return {
+                    isMerge: parents.trim().split(/\s+/).length > 1,
+                    subject: lines[0],
+                    body: lines.slice(1)
+                };
+            });
     } else {
         return undefined;
     }
 }
 
 /**
- * Gets the commit message for a certain commitId
+ * Splits a raw commit message into trimmed lines (handles CRLF).
  *
- * @param commitId
- * @returns {Promise<*>}
+ * @param message
+ * @returns {string[]}
  */
-async function getCommitMessage(commitId) {
-    let info = await git.show([commitId, "--pretty=oneline"]);
-    return info.split("\n")[0].replace(commitId + " ", "");
+function splitLines(message) {
+    return (message || "").split(/\r?\n/).map(line => line.trim());
 }
 
 /**
- * Gets the commit messages of the given commits
+ * Gets the first line of the commit message for a certain (non-merge) commitId
+ *
+ * @param commitId
+ * @returns {Promise<string>}
+ */
+async function getCommitMessage(commitId) {
+    const message = await git.show(["-s", "--format=%B", commitId]);
+    return splitLines(message)[0];
+}
+
+/**
+ * Warns if the repository is a shallow clone: then merge commits may not be recognized (missing
+ * parents) and the evaluated range may be truncated, so issue keys can be missing silently.
+ */
+async function warnIfShallow() {
+    try {
+        const shallow = await git.revparse(["--is-shallow-repository"]);
+        if (shallow.trim() === "true") {
+            core.warning("The repository is a shallow clone. Merge commits may not be recognized and "
+                + "commits may be missing, so issue keys can be missing. Use a fetch-depth that covers "
+                + "all commits of the merged branch, or 0 for the full history.");
+        }
+    } catch (e) {
+        core.debug("Could not check for a shallow repository: " + e.message);
+    }
+}
+
+/**
+ * Gets the relevant part of the commit messages of the given commits: the first line, and for
+ * merge commits additionally the next non-empty line (the PR title on GitHub).
  *
  * @param commits
- * @returns {*[]}
+ * @returns {string[]}
  */
 function getCommitMessages(commits) {
-    const retVal = [];
-    for (let i = 0; i < commits.length; i++) {
-        let commit = commits[i];
-        if (typeof commit !== "string") {
-            commit = commit.message;
-        }
-        retVal[retVal.length] = commit;
+    if (!commits) {
+        return [];
     }
-    return retVal;
+    return commits.map(commit => {
+        if (!commit.isMerge) {
+            return commit.subject;
+        }
+        const prTitle = commit.body.find(line => line.length > 0);
+        return prTitle ? commit.subject + "\n" + prTitle : commit.subject;
+    });
 }
 
 /**
@@ -176,27 +222,8 @@ module.exports = findRelevantCommits;
 
 /***/ }),
 
-/***/ 6136:
-/***/ ((module, __unused_webpack_exports, __nccwpck_require__) => {
-
-const core = __nccwpck_require__(7484);
-const findRelevantCommits = __nccwpck_require__(2850);
-
-let baseDir, commitId, mainBranch;
-(async () => {
-    try {
-        commitId = core.getInput("commitId");
-        mainBranch = core.getInput("mainBranch");
-        baseDir = core.getInput("baseDir");
-
-        const commitMessages = await findRelevantCommits(commitId, mainBranch, baseDir);
-        const jiraIssueKeys = getJiraIssueKeys(commitMessages).join(',');
-        core.info("Found the following JIRA issue keys: " + jiraIssueKeys);
-        core.setOutput('issueKeys', jiraIssueKeys);
-    } catch (error) {
-        core.setFailed(error.message);
-    }
-})();
+/***/ 6750:
+/***/ ((module) => {
 
 /**
  * Default Regular Expression which will match standard Jira Issue Identifiers. These consist of
@@ -241,27 +268,26 @@ const defaultPattern = "((?<!([A-Z]{1,10})-?)[A-Z]+-[1-9]\\d*(?![^\\s:.,;!\"/|)}
 
 /**
  * Uses the Regex to extract one or more Jira issue key(s) from the given commit messages.
+ * Each key is returned only once, in the order of its first occurrence.
  *
  * @param commitMessages
  * @returns {*[]}
  */
 function getJiraIssueKeys(commitMessages) {
-    const retVal = [];
-    for (let i = 0; i < commitMessages.length; i++) {
-        let commitMessage = commitMessages[i];
+    const retVal = new Set(); // removes duplicates, keeps the order of first occurrence
+    for (const commitMessage of commitMessages) {
         const re = new RegExp(defaultPattern, "g"); // re-create due to stateful use
+        let match;
         while ((match = re.exec(commitMessage)) !== null) {
-            retVal.push(match[0]);
+            retVal.add(match[0]);
         }
     }
-    return retVal;
+    return [...retVal];
 }
 
-// just for testing
 module.exports = {
     getJiraIssueKeys: getJiraIssueKeys
 };
-
 
 
 /***/ }),
@@ -34096,12 +34122,27 @@ Object.defineProperty(exports,Symbol.toStringTag,{value:"Module"});const h=__ncc
 /******/ 	if (typeof __nccwpck_require__ !== 'undefined') __nccwpck_require__.ab = __dirname + "/";
 /******/ 	
 /************************************************************************/
-/******/ 	
-/******/ 	// startup
-/******/ 	// Load entry module and return exports
-/******/ 	// This entry module is referenced by other modules so it can't be inlined
-/******/ 	var __webpack_exports__ = __nccwpck_require__(6136);
-/******/ 	module.exports = __webpack_exports__;
-/******/ 	
+var __webpack_exports__ = {};
+const core = __nccwpck_require__(7484);
+const findRelevantCommits = __nccwpck_require__(2850);
+const {getJiraIssueKeys} = __nccwpck_require__(6750);
+
+let baseDir, commitId, mainBranch;
+(async () => {
+    try {
+        commitId = core.getInput("commitId");
+        mainBranch = core.getInput("mainBranch");
+        baseDir = core.getInput("baseDir");
+
+        const commitMessages = await findRelevantCommits(commitId, mainBranch, baseDir);
+        const jiraIssueKeys = getJiraIssueKeys(commitMessages).join(',');
+        core.info("Found the following JIRA issue keys: " + jiraIssueKeys);
+        core.setOutput('issueKeys', jiraIssueKeys);
+    } catch (error) {
+        core.setFailed(error.message);
+    }
+})();
+
+module.exports = __webpack_exports__;
 /******/ })()
 ;
